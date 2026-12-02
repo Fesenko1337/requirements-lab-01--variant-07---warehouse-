@@ -1,0 +1,86 @@
+@startuml landscape
+title Контур систем. СЛИ — интеграция ERP «СтройБаза-4.2» с API ТК «ГрузВектор v2»
+
+left to right direction
+skinparam linetype polyline
+skinparam nodesep 40
+skinparam ranksep 60
+skinparam shadowing false
+skinparam defaultFontSize 12
+
+actor "Покупатель" as Buyer
+actor "Кладовщик" as Warehouse
+actor "Оператор КЦ" as Operator
+actor "Логист-диспетчер" as Logistic
+
+package "ERP «СтройБаза-4.2»" {
+  component "Сайт" as Site
+  component "ТСД" as Tsd
+  component "Рабочее место\nсотрудника" as ErpUI
+  component "Внутренний\nREST-шлюз" as ErpApi
+  database "PostgreSQL 11" as ErpDb
+}
+
+package "СЛИ — система\nлогистической интеграции" {
+  component "Webhook\nendpoint" as TkHook
+  component "Обработчик\nсобытий и задач" as Sli
+  database "Очереди\nсобытий и задач" as SliQueue
+  database "Хранилище\nсекретов" as Vault
+}
+
+package "API ТК\n«ГрузВектор v2»" {
+  component "REST API" as TkApi
+}
+
+package "Принтер Zebra" {
+  component "Приём ZPL" as Zebra
+}
+
+' --- Роли и точки входа ---
+Buyer --> Site
+Warehouse --> Tsd
+Operator --> ErpUI
+Logistic --> ErpUI
+
+' --- ERP внутри ---
+Site --> ErpApi
+Tsd --> ErpApi
+ErpUI --> ErpApi
+ErpApi --> ErpDb : через шлюз\n(LI-1, НФТ-6)
+
+' --- ERP ↔ СЛИ ---
+ErpApi <--> Sli : REST:\nзапросы и ответы\n(НФТ-1)
+ErpApi ..> Sli : событие ASSEMBLED\n(DE-5)
+
+' --- СЛИ внутри ---
+Sli <--> SliQueue : запись/чтение\n(НФТ-10, 26)
+Sli --> Vault : чтение секретов\n(НФТ-7)
+
+' --- СЛИ ↔ ТК и webhook ---
+Sli --> TkApi : REST\n(НФТ-2)
+TkApi --> TkHook : webhook\n(НФТ-3)
+TkHook --> SliQueue : запись\n(НФТ-11)
+TkHook --> TkApi : HTTP 200\nпосле сохранения\n(НФТ-11)
+SliQueue --> Sli : асинхронная\nобработка
+
+' --- СЛИ → Zebra ---
+Sli ..> Zebra : ZPL\n(DE-6)
+
+note bottom of ErpApi
+  DE-5: запись трека и обновление статусов
+  зависят от доработки схемы ERP и REST-шлюза.
+  Транспорт события ASSEMBLED не зафиксирован.
+end note
+
+note bottom of Sli
+  Собственного UI у СЛИ нет.
+  Покупатель — сайт, кладовщик — ТСД,
+  оператор и логист — рабочее место ERP.
+end note
+
+note bottom of Zebra
+  DE-6: транспорт ZPL до принтера
+  не зафиксирован в концепции.
+end note
+
+@enduml
