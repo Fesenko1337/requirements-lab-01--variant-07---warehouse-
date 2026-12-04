@@ -1,0 +1,47 @@
+@startuml sequence-tk-tariff
+title КНТ-5 Тариф ТК (СЛИ -> ТК). ФТ-1.2; НФТ-2, НФТ-14
+autonumber
+skinparam shadowing false
+skinparam defaultFontSize 12
+
+box "СЛИ" #F7FAFC
+participant "Обработчик" as Sli
+participant "Общий ограничитель\nчастоты на аккаунт" as Rl
+participant "Хранилище секретов" as Vault
+end box
+participant "API ТК «ГрузВектор v2»" as Tk
+
+Sli -> Vault : Получить серверный Bearer-токен (НФТ-7)
+Vault --> Sli : Значение токена
+Sli -> Rl : Запросить слот отправки
+note over Sli, Rl
+  Лимит 5 rps установлен на аккаунт (Блок 3.1, LI-3);
+  AC-9 распространяет его на все запросы к API ТК.
+  Ограничитель общий для всех экземпляров и всех методов.
+end note
+
+alt Слот не выдан
+  Rl --> Sli : Ожидание в очереди ограничения
+  note over Sli, Rl : Приблизительная или устаревшая стоимость не выдаётся (ФТ-1.2)
+else Слот выдан
+  Sli -> Tk : POST /api/v2/calculator/tariff\nAuthorization: Bearer\n{ sender_city_fias, receiver_address, cargo_places (кг, м) }
+  alt 200 OK
+    Tk --> Sli : { cost }
+    note over Sli, Tk : Расчёт max(физ., объёмный) и наценку 40%\nза габарит > 2,2 м выполняет ТК (BR-1, LI-6)
+  else 429 Too Many Requests
+    Tk --> Sli : 429
+    Sli -> Rl : Вернуть запрос в очередь ожидания
+    Sli -> Sli : Зафиксировать превышение и сопоставить\nс работой общего ограничителя
+    note over Sli, Rl
+      Лимит общий на аккаунт: ответ 429 сам по себе не доказывает
+      ошибку конкретного экземпляра СЛИ.
+    end note
+  else 400 Bad Request
+    Tk --> Sli : 400 { error }
+    note over Sli : Класс «Ошибка данных» -> в ERP через КНТ-1 как 4xx
+  else Таймаут или 5xx
+    Tk --> Sli : Нет ответа / 5xx
+    note over Sli : Класс «ТК недоступна» (НФТ-19) -> в ERP через КНТ-1 как 503
+  end
+end
+@enduml
