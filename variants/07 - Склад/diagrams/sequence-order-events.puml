@@ -1,0 +1,89 @@
+@startuml sequence-order-events
+title КНТ-3 События заказа (ERP -> СЛИ): ASSEMBLED / CANCEL / REPRINT.\nВетки альтернативны: за один вызов приходит ровно один event_type
+autonumber
+skinparam shadowing false
+skinparam defaultFontSize 12
+
+actor "Кладовщик" as Wh
+actor "Покупатель" as Buyer
+actor "Оператор КЦ" as Op
+participant "ТСД (ERP)" as Tsd
+participant "Сайт (ERP)" as Site
+participant "ERP «СтройБаза-4.2»" as Erp
+box "СЛИ" #F7FAFC
+participant "API СЛИ" as SliApi
+participant "Обработчик" as Sli
+participant "Очередь задач\nи событий" as Q
+end box
+participant "API ТК" as Tk
+
+alt Ветка A. Завершение сборки -> ASSEMBLED
+  Wh -> Tsd : Сканировать последнюю позицию
+  Tsd -> Erp : Завершить сборку
+  Erp -> Erp : Статус ASSEMBLED
+  Erp -> SliApi : POST /sli/v1/orders/events\nAuthorization: сервисные данные ERP (НФТ-1)\n{ event_type: ASSEMBLED, order_id, initiator_id,\ninitiator_role, timestamp, recipient, delivery_point,\npickup_date, places_count, items, validation_passed }
+  SliApi -> SliApi : Проверка подлинности канала (НФТ-1)\nи полномочий инициатора (НФТ-27)
+  SliApi -> SliApi : Дедупликация события (ФТ-3.1)
+  alt Событие уже обработано
+    SliApi --> Erp : 200 { status: "DUPLICATE" }
+  else Обязательные данные в событии отсутствуют
+    SliApi --> Erp : 422 INCOMPLETE_PAYLOAD
+    ref over Sli, Erp : КНТ-4 «Ошибка валидации» + задача оператору
+  else Новое событие, данные полны
+    SliApi -> Q : Поставить задачу регистрации\n(устойчиво, НФТ-10)
+    SliApi --> Erp : 200 { status: "ACCEPTED" }
+    Erp --> Tsd : Подтверждение сборки (p95 <= 500 мс, НФТ-16)
+    ref over Sli, Tk : КНТ-6 Регистрация ТК\n(асинхронно, с атомарной проверкой отмены)
+  end
+
+else Ветка B. Отмена -> CANCEL
+  Buyer -> Site : Нажать «Отменить заказ»
+  Site -> Erp : Запрос отмены
+  Op -> Erp : Зафиксировать обращение клиента об отмене
+  Erp -> Erp : При COURIER_ASSIGNED автоотмена блокируется (AC-10, LI-8)
+  Erp -> SliApi : POST /sli/v1/orders/events\n{ event_type: CANCEL, order_id, initiator_id,\ninitiator_role, current_erp_status, last_tk_status, timestamp }
+  SliApi -> SliApi : Проверка подлинности (НФТ-1)\nи полномочий инициатора (НФТ-27)
+  alt Задача регистрации не захвачена обработчиком
+    SliApi -> Q : Атомарно перевести задачу в CANCELLED\n(проверка и смена состояния одной операцией)
+    alt Перевод удался
+      SliApi --> Erp : 200 { action: "REGISTRATION_CANCELLED" }
+      Erp -> Erp : CANCELLED, cancel_reason=customer_canceled;\nвозврат средств выполняет ERP (AC-12)
+    else Задача уже захвачена (гонка)
+      SliApi --> Erp : 200 { action: "MANUAL_REQUIRED" }
+      note over SliApi, Q : Отправление могло быть создано:\nутверждать обратное нельзя (ФТ-7.1)
+      ref over Sli, Erp : КНТ-4 Задача оператору КЦ
+    end
+  else Регистрация отправлена, COURIER_ASSIGNED не получен
+    SliApi --> Erp : 200 { action: "MANUAL_REQUIRED" }
+    ref over Sli, Erp : КНТ-4 Задача оператору КЦ\nметод отмены ТК не подтверждён (DE-2, LI-7)
+  else Получен COURIER_ASSIGNED
+    SliApi --> Erp : 200 { action: "ESCALATED" }
+    ref over Sli, Erp : КНТ-4 Задача логисту-диспетчеру\nвызов API отмены не выполняется (ФТ-8.1)
+  end
+
+else Ветка C. Повторная печать -> REPRINT
+  Wh -> Tsd : Нажать «Повторить печать»
+  Tsd -> Erp : Запрос повторной печати
+  Erp -> SliApi : POST /sli/v1/orders/events\n{ event_type: REPRINT, order_id, initiator_id,\ninitiator_role, timestamp }
+  SliApi -> SliApi : Проверка подлинности (НФТ-1)\nи полномочий инициатора (НФТ-27)
+  alt Отправление зарегистрировано, gv_tracking_number известен
+    SliApi --> Erp : 200 { action: "REPRINT_ACCEPTED" }
+    ref over Sli, Tk : КНТ-7 Получить этикетку того же отправления\nи передать на печать (DE-6)
+    note over Sli, Tk : Хранение байтов ZPL не предусмотрено (НФТ-26):\nэтикетка запрашивается заново, пересборка не требуется (НФТ-12)
+  else Отправление не зарегистрировано
+    SliApi --> Erp : 409 SHIPMENT_NOT_REGISTERED
+    Erp --> Tsd : Ошибка на ТСД
+  end
+end
+
+note over SliApi
+  Общие исходы для всех веток: 401 — канал не подтверждён;
+  403 — роль инициатора не имеет права на операцию (НФТ-27).
+  Роль — утверждение доверенной ERP о пользователе, аутентифицированном
+  в ERP; СЛИ своих учётных записей не ведёт (НФТ-4) и произвольное
+  значение роли из тела запроса доказательством полномочий не считает.
+  Механизм передачи и сопоставления роли согласуется с командой ERP.
+  Инициаторы обращаются только к ERP (сайт, ТСД, рабочее место);
+  в СЛИ событие передаёт ERP.
+end note
+@enduml
