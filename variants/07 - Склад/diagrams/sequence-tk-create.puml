@@ -1,0 +1,74 @@
+@startuml sequence-tk-create
+title КНТ-6 Регистрация отправления (СЛИ -> ТК). ФТ-3.3; НФТ-8, НФТ-9
+autonumber
+skinparam shadowing false
+skinparam defaultFontSize 12
+
+box "СЛИ" #F7FAFC
+participant "Обработчик" as Sli
+participant "Очередь задач" as Q
+participant "Общий ограничитель\nчастоты на аккаунт" as Rl
+participant "Хранилище секретов" as Vault
+end box
+participant "API ТК «ГрузВектор v2»" as Tk
+participant "REST-шлюз ERP" as ErpApi
+
+Sli -> Q : Захватить задачу регистрации
+Sli -> Sli : Проверить признак валидации и обязательные поля (ФТ-3.2)
+
+alt Валидация не пройдена или полей не хватает
+  ref over Sli, ErpApi : КНТ-4 «Ошибка валидации» + задача оператору (AC-13)
+else Данные готовы
+  Sli -> Vault : Получить серверный Bearer-токен (НФТ-7)
+  loop Первый запрос + не более 5 повторов (AC-16, ФТ-3.3);\nинтервалы 1, 2, 4, 8, 16 с — проектное допущение (RI-12, AS-5)
+    Sli -> Q : Атомарно проверить состояние задачи\nнепосредственно перед отправкой
+    alt Задача отменена (получен CANCEL)
+      note over Sli, Q : POST /orders/create не выполняется (ФТ-7.1)
+      break Отмена: регистрация прекращается
+        Sli -> Q : Зафиксировать исход «отменено до отправки»
+      end
+    else Задача активна
+      Sli -> Rl : Запросить слот отправки (общий лимит, AC-9)
+      Sli -> Tk : POST /api/v2/orders/create\nAuthorization: Bearer\n{ client_order_id (<= 32), recipient (E.164),\ndelivery_point, pickup_date, places_count, items }
+      alt 201 Created
+        Tk --> Sli : { gv_tracking_number, label_url, order_status: REGISTERED }
+        Sli -> Q : Сохранить время регистрации в записи задачи\n(состояние DONE, запись сохраняется устойчиво, НФТ-10)
+        ref over Sli, ErpApi : КНТ-4 Запись gv_tracking_number и label_url
+        ref over Sli, Tk : КНТ-7 Получение этикетки ZPL
+        break Успех: повторы прекращаются
+          Sli -> Q : Закрыть задачу регистрации
+        end
+      else 400 Ошибка валидации
+        Tk --> Sli : 400 { error }
+        ref over Sli, ErpApi : КНТ-4 «Ошибка валидации» + задача оператору
+        break Детерминированный отказ: повторы не выполняются
+          Sli -> Q : Зафиксировать отказ
+        end
+      else 429 Too Many Requests
+        Tk --> Sli : 429
+        Sli -> Rl : Вернуть запрос в ожидание слота
+        note over Sli, Rl : Защитная обработка: код 429 для этого метода\nдокументацией ТК не описан. Успехом не считается
+      else Таймаут или 5xx
+        Tk --> Sli : Нет ответа / 5xx
+        note over Sli, Tk
+          Исход неизвестен: отправление могло быть создано.
+          Отсутствие ответа не трактуется как «не создано».
+        end note
+      end
+    end
+  end
+  alt Обращения исчерпаны, ответа нет
+    ref over Sli, ErpApi : КНТ-4 Задача оператору КЦ на ручную регистрацию (AC-16)
+    note over Sli : Работа склада не блокируется (НФТ-16)
+  end
+end
+
+note over Sli, Q
+  Время регистрации и order_id хранятся в устойчивой записи задачи
+  и остаются доступны cron (НФТ-15). Это атрибуты задачи, а не
+  реестр заказов: трек, label_url, cancel_reason и статус — в ERP
+  (НФТ-26, DE-9).
+  Поле comment в опубликованном контракте отсутствует: передаётся
+  только после подтверждения владельцем API (NFR-C3, AC-19).
+end note
+@enduml
