@@ -1,0 +1,82 @@
+@startuml sequence-order-update
+title КНТ-4 Обновление заказа (СЛИ -> ERP): трек / статус / причина / задачи.\nФТ-3.4, 5.2, 9.1, 3.5, 6.1, 8.1
+autonumber
+skinparam shadowing false
+skinparam defaultFontSize 12
+
+box "СЛИ" #F7FAFC
+participant "Обработчик" as Sli
+participant "Очередь задач\nи событий" as Q
+participant "Хранилище секретов" as Vault
+end box
+participant "REST-шлюз ERP" as ErpApi
+participant "Рабочее место ERP" as ErpUI
+actor "Оператор КЦ" as Op
+actor "Логист-диспетчер" as Log
+
+Sli -> Q : Взять необработанный результат или событие
+Sli -> Vault : Получить сервисные учётные данные ERP (НФТ-7)
+Vault --> Sli : Значение токена
+
+alt Ветка A. Результат регистрации (ФТ-3.4)
+  Sli -> ErpApi : PATCH /api/v1/orders/{id}\nAuthorization: сервисные данные СЛИ (НФТ-1)\n{ gv_tracking_number, label_url }
+  ErpApi --> Sli : 200 { applied: true }
+  Log -> ErpUI : Открыть карточку заказа
+  ErpUI --> Log : Трек и label_url доступны (EP-10)
+
+else Ветка B. Статус из webhook (ФТ-5.2, 9.1)
+  Sli -> ErpApi : PATCH /api/v1/orders/{id}\n{ status, last_tk_status, event_timestamp, cancel_reason? }
+  ErpApi -> ErpApi : Сравнить event_timestamp с последним применённым\n(хранение — расширение DE-9, проектное предложение)
+  alt Событие старше применённого
+    ErpApi --> Sli : 200 { applied: false, reason: "STALE_EVENT" }
+    note over Sli, ErpApi : Откат статуса не выполняется (ФТ-5.2);\nправило применяется по каждому отправлению
+  else Метки времени равны
+    ErpApi --> Sli : 200 { applied: false, reason: "AMBIGUOUS_EVENT" }
+    note over Sli, ErpApi : Одинаковое время не даёт\nоснования для перехода; событие уходит на разбор
+  else Событие актуально
+    ErpApi --> Sli : 200 { applied: true }
+    opt new_status = DELIVERY_FAILED
+      Sli -> ErpApi : PATCH /api/v1/orders/{id}\n{ status: CANCELLED, cancel_reason: "delivery_failed",\ntask: { type: "refund_and_pickup", assignee_role: "OPERATOR", dedup_key } }
+      ErpApi --> Sli : 200 { applied: true, task_id }
+      ErpUI --> Op : Задача: ручной возврат денег и забор товара (AC-12)
+      Sli -> ErpApi : PATCH /api/v1/orders/{id}\n{ task: { type: "return_goods", assignee_role: "LOGISTIC", dedup_key } }
+      ErpApi --> Sli : 200 { task_id }
+      ErpUI --> Log : Задача и отчёт: возврат товара на склад (AC-11, EP-9)
+      note over Sli, ErpApi : Автоматический возврат денег и товара не выполняется —\nвне MVP (LI-8, §6.2)
+    end
+  end
+
+else Ветка C. Задача или алерт (ФТ-3.5, 6.1, 8.1)
+  Sli -> ErpApi : PATCH /api/v1/orders/{id}\n{ task: { type, assignee_role, status, dedup_key } }
+  alt Задача с тем же dedup_key существует
+    ErpApi --> Sli : 200 { task_id, created: false }
+    note over Sli, ErpApi : Повтор webhook не создаёт дубль задачи (НФТ-11)
+  else Задача создана
+    ErpApi --> Sli : 200 { task_id, created: true }
+    ErpUI --> Op : Задача оператору КЦ
+    ErpUI --> Log : Задача логисту-диспетчеру
+    note over Sli, ErpApi : Статус заказа не изменён —\nсамостоятельный исход (ФТ-8.1)
+  end
+end
+
+alt Отказ подлинности или прав: 401 / 403
+  ErpApi --> Sli : 401 / 403
+  Sli -> Sli : Зафиксировать ошибку конфигурации или прав доступа
+  note over Sli, ErpApi
+    Обновление успешным не считается. Автоматические повторы
+    не выполняются: постоянная ошибка учётных данных не исчезнет
+    от повторения. Восстановление — после устранения причины.
+  end note
+else Механизм задач не согласован или недоступен
+  ErpApi --> Sli : 404 / 501 (проектное предложение)
+  Sli -> Sli : Зафиксировать сбой передачи задачи (ФТ-3.5, ФТ-8.1)
+  note over Sli, ErpApi
+    DE-9 подтверждает поля заказа (трек, label_url, cancel_reason).
+    Объект task и его маршрутизация — расширение шлюза,
+    требует согласования с командой ERP.
+  end note
+else Шлюз недоступен, таймаут или 5xx
+  Sli -> Q : Вернуть элемент в очередь на повтор (НФТ-10)
+  note over Sli, ErpApi : Прямое обращение к PostgreSQL ERP запрещено (НФТ-6, LI-1)
+end
+@enduml
