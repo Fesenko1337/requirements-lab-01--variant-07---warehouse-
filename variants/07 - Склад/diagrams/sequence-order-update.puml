@@ -1,0 +1,134 @@
+@startuml sequence-order-update
+title КНТ-4 Обновление заказа (СЛИ -> ERP).\nКаждая ветка — отдельный PATCH со своими исходами
+autonumber
+skinparam shadowing false
+skinparam defaultFontSize 12
+
+box "СЛИ" #F7FAFC
+participant "Обработчик" as Sli
+participant "Очередь задач\nи событий" as Q
+participant "Хранилище секретов" as Vault
+end box
+participant "REST-шлюз ERP" as ErpApi
+participant "Рабочее место ERP" as ErpUI
+actor "Оператор КЦ" as Op
+actor "Логист-диспетчер" as Log
+
+Sli -> Q : Взять необработанный результат или событие
+Sli -> Vault : Получить сервисные учётные данные ERP (НФТ-7)
+Vault --> Sli : Значение токена
+
+alt Ветка A. Результат регистрации (ФТ-3.4)
+  Sli -> ErpApi : PATCH /api/v1/orders/{id}\nAuthorization: сервисные данные СЛИ (НФТ-1)\n{ gv_tracking_number, label_url }
+  alt 200 OK
+    ErpApi --> Sli : 200 { applied: true }
+    Sli -> Q : Перевести элемент в DONE\n(время регистрации сохраняется для cron, НФТ-15)
+    Log -> ErpUI : Открыть карточку заказа
+    ErpUI --> Log : Трек и label_url доступны (EP-10)
+  else 401 / 403 — отказ подлинности или прав
+    ErpApi --> Sli : 401 / 403
+    Sli -> Q : Перевести элемент в BLOCKED, данные сохранить
+    note over Sli, Q : Автоповторы не выполняются: постоянная ошибка\nучётных данных не исчезнет от повторения.\nЭлемент не удаляется и доступен для обработки\nпосле исправления доступа (НФТ-10)
+  else 404 — заказ не найден
+    ErpApi --> Sli : 404
+    Sli -> Q : Перевести элемент в INVALID (разбор сопоставления)
+  else Таймаут или 5xx
+    ErpApi --> Sli : Нет ответа / 5xx
+    Sli -> Q : Вернуть элемент в очередь на повтор (НФТ-10)
+  end
+
+else Ветка B. Статус из webhook (ФТ-5.2, 9.1)
+  Sli -> ErpApi : PATCH /api/v1/orders/{id}\n{ status, last_tk_status, event_timestamp, cancel_reason? }
+  alt 200 OK — шлюз сопоставил метки времени
+    ErpApi -> ErpApi : Сравнить event_timestamp с последним применённым\n(хранение — расширение DE-9, проектное предложение)
+    alt Событие старше применённого
+      ErpApi --> Sli : 200 { applied: false, reason: "STALE_EVENT" }
+      Sli -> Q : Отметить событие обработанным без перехода статуса
+    else Метки времени равны
+      ErpApi --> Sli : 200 { applied: false, reason: "AMBIGUOUS_EVENT" }
+      Sli -> Q : Перевести событие в карантин на разбор
+    else Событие актуально
+      ErpApi --> Sli : 200 { applied: true }
+      Sli -> Q : Отметить событие обработанным\n(запись дедупликации сохраняется, НФТ-11)
+      opt new_status = DELIVERY_FAILED
+        Sli -> ErpApi : PATCH /api/v1/orders/{id}\n{ task: { type: "refund_and_pickup", assignee_role: "OPERATOR",\ndedup_key: order_id + task_type } }
+        alt 200 OK
+          ErpApi --> Sli : 200 { task_id, created: true | false }
+          ErpUI --> Op : Задача: ручной возврат денег и забор товара (AC-12)
+        else 401 / 403
+          ErpApi --> Sli : 401 / 403
+          Sli -> Q : BLOCKED; дальнейшие вызовы по событию не выполняются
+        else 404 / 501 / 5xx / таймаут
+          ErpApi --> Sli : Отказ или недоступность
+          Sli -> Q : PARTIAL: задача OPERATOR не создана
+        end
+        Sli -> ErpApi : PATCH /api/v1/orders/{id}\n{ task: { type: "return_goods", assignee_role: "LOGISTIC",\ndedup_key: order_id + task_type } }
+        alt 200 OK
+          ErpApi --> Sli : 200 { task_id, created: true | false }
+          ErpUI --> Log : Задача и отчёт: возврат товара на склад (AC-11, EP-9)
+        else 401 / 403
+          ErpApi --> Sli : 401 / 403
+          Sli -> Q : BLOCKED; обработка возобновляется после исправления доступа
+        else 404 / 501 / 5xx / таймаут
+          ErpApi --> Sli : Отказ или недоступность
+          Sli -> Q : PARTIAL: задача LOGISTIC не создана
+          note over Sli, Q
+            Частичный успех допустим и безопасно повторяем:
+            dedup_key = order_id + task_type уникален для каждой задачи,
+            повтор создаёт только недостающую (created: false для готовой).
+            Запись статуса идемпотентна, поэтому повторная обработка
+            всего события не приводит к дублям (НФТ-11).
+          end note
+        end
+        note over Sli, ErpApi
+          Автоматический возврат денег и товара не выполняется — вне MVP (LI-8, §6.2).
+          Альтернатива для согласования с ERP: один PATCH с массивом tasks
+          и поэлементным dedup_key — тогда частичного успеха не возникает.
+        end note
+      end
+    end
+  else 401 / 403 — отказ подлинности или прав
+    ErpApi --> Sli : 401 / 403
+    Sli -> Q : Перевести элемент в BLOCKED, данные сохранить
+  else 404 — заказ не найден
+    ErpApi --> Sli : 404
+    Sli -> Q : Перевести элемент в INVALID
+  else Таймаут или 5xx
+    ErpApi --> Sli : Нет ответа / 5xx
+    Sli -> Q : Вернуть элемент в очередь на повтор (НФТ-10)
+  end
+
+else Ветка C. Задача или алерт (ФТ-3.5, 6.1, 8.1)
+  Sli -> ErpApi : PATCH /api/v1/orders/{id}\n{ task: { type, assignee_role, status, dedup_key: order_id + task_type } }
+  alt 200 OK — задача создана
+    ErpApi --> Sli : 200 { task_id, created: true }
+    ErpUI --> Op : Задача оператору КЦ
+    ErpUI --> Log : Задача логисту-диспетчеру
+    note over Sli, ErpApi : Статус заказа не изменён —\nсамостоятельный исход (ФТ-8.1)
+  else 200 OK — задача с тем же dedup_key уже существует
+    ErpApi --> Sli : 200 { task_id, created: false }
+    note over Sli, ErpApi : Повтор webhook не создаёт дубль задачи (НФТ-11)
+  else 401 / 403
+    ErpApi --> Sli : 401 / 403
+    Sli -> Q : BLOCKED, данные сохранить; автоповторы не выполняются
+  else 404 / 501 — механизм задач не согласован или не реализован
+    ErpApi --> Sli : 404 / 501 (проектное предложение кодов)
+    Sli -> Q : Сохранить элемент и зафиксировать сбой передачи задачи
+    note over Sli, ErpApi
+      DE-9 подтверждает поля заказа (трек, label_url, cancel_reason).
+      Объект task, его маршрутизация и dedup_key — расширение шлюза,
+      требует согласования с командой ERP.
+    end note
+  else Таймаут или 5xx
+    ErpApi --> Sli : Нет ответа / 5xx
+    Sli -> Q : Вернуть элемент в очередь на повтор (НФТ-10)
+  end
+end
+
+note over Sli, ErpApi
+  Прямое обращение к PostgreSQL ERP запрещено (НФТ-6, LI-1).
+  При BLOCKED задача оператору через тот же шлюз недоступна,
+  поэтому сигнал о проблеме конфигурации идёт в журнал
+  и канал эксплуатации (НФТ-21), а не в очередь задач ERP.
+end note
+@enduml

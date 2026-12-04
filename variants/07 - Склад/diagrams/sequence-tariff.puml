@@ -1,0 +1,66 @@
+@startuml sequence-tariff
+title КНТ-1 Расчёт тарифа (ERP -> СЛИ). ФТ-1.1, ФТ-1.2
+autonumber
+skinparam shadowing false
+skinparam defaultFontSize 12
+
+actor "Покупатель" as Buyer
+participant "Сайт (ERP)" as Site
+participant "ERP «СтройБаза-4.2»" as Erp
+box "СЛИ" #F7FAFC
+participant "API СЛИ" as SliApi
+participant "Обработчик" as Sli
+end box
+participant "API ТК «ГрузВектор v2»" as Tk
+
+Buyer -> Site : Оформить заказ\n(адрес доставки выбран в форме оформления)
+Site -> Erp : Запросить стоимость доставки
+Erp -> Erp : Прочитать ВГХ (nomenclature_dim, г/мм)\nи адрес доставки заказа (строка)
+Erp -> SliApi : POST /sli/v1/calculator/tariff\nAuthorization: сервисные данные ERP (НФТ-1)\n{ sender_city_fias, receiver_address, cargo_places (г/мм) }
+SliApi -> SliApi : Проверка подлинности (НФТ-1)
+
+alt Подтверждение невалидно
+  SliApi --> Erp : 401 + журнал
+else Подтверждение валидно
+  alt receiver_address отсутствует или пуст
+    SliApi --> Erp : 422 ADDRESS_REQUIRED
+    note over SliApi, Erp
+      receiver_address обязателен по контракту ТК (Блок 3.1).
+      Без адреса вызов калькулятора не выполняется.
+    end note
+  else Одно или несколько измерений ВГХ = NULL
+    SliApi --> Erp : 422 MISSING_DIMENSIONS
+    Erp -> Site : «Доставка этого товара временно недоступна»
+    Site -> Buyer : Блокировка доставки товара (AC-2, LI-5)
+  else Вес грузового места > 1500 кг
+    SliApi --> Erp : 422 WEIGHT_LIMIT
+    Erp -> Site : «Требуется помощь оператора»
+    note over Erp, Site
+      Помощь оператора = ручное деление заказа на грузовые
+      места по складскому регламенту (§6.2, LI-12, RI-10).
+      Обход ограничения 1500 кг не допускается: повторный
+      расчёт возможен только после деления, каждое место <= 1500 кг.
+    end note
+  else Данные полны
+    Sli -> Sli : г -> кг, мм -> м (НФТ-18)
+    ref over Sli, Tk : КНТ-5 Тариф ТК\n(общий ограничитель частоты)
+    alt Тариф получен
+      Sli --> Erp : 200 { cost }
+      Erp -> Site : Стоимость доставки
+      Site -> Buyer : Показать стоимость до оплаты (AC-1)
+    else ТК недоступна или ожидание слота не завершилось
+      Sli --> Erp : 503 TK_UNAVAILABLE (НФТ-19)
+      Erp -> Site : Повторить позже
+      note over Erp, Site : Неподтверждённая стоимость не показывается,\nоплата без тарифа не разрешается (ФТ-1.2)
+    end
+  end
+end
+
+note over Sli
+  Здесь адрес — строка для геокодинга ТК (Блок 3.1).
+  Структурированный адрес с корпусом/квартирой для регистрации
+  формируется в КНТ-2 (Блок 3.2, ФТ-2.2) — это разные данные.
+  Габарит > 2,2 м не блокирует: наценку считает ТК (AC-14, LI-6).
+  Полный адрес в технические логи не пишется (НФТ-5).
+end note
+@enduml
