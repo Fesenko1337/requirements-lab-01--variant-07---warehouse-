@@ -3,10 +3,11 @@ title Контур систем. СЛИ — интеграция ERP «Стро�
 
 left to right direction
 skinparam linetype polyline
-skinparam nodesep 40
-skinparam ranksep 60
+skinparam nodesep 50
+skinparam ranksep 80
 skinparam shadowing false
 skinparam defaultFontSize 12
+skinparam ArrowFontSize 11
 
 actor "Покупатель" as Buyer
 actor "Кладовщик" as Warehouse
@@ -21,12 +22,7 @@ package "ERP «СтройБаза-4.2»" {
   database "PostgreSQL 11" as ErpDb
 }
 
-package "СЛИ — система\nлогистической интеграции" {
-  component "Webhook\nendpoint" as TkHook
-  component "Обработчик\nсобытий и задач" as Sli
-  database "Очереди\nсобытий и задач" as SliQueue
-  database "Хранилище\nсекретов" as Vault
-}
+component "СЛИ — система\nлогистической интеграции" as Sli
 
 package "API ТК\n«ГрузВектор v2»" {
   component "REST API" as TkApi
@@ -36,51 +32,66 @@ package "Принтер Zebra" {
   component "Приём ZPL" as Zebra
 }
 
-' --- Роли и точки входа ---
-Buyer --> Site
-Warehouse --> Tsd
-Operator --> ErpUI
-Logistic --> ErpUI
+' --- Внутренние потоки ERP (не контракты) ---
+Buyer -[#gray]-> Site : не контракт
+Warehouse -[#gray]-> Tsd : не контракт
+Operator -[#gray]-> ErpUI : не контракт
+Logistic -[#gray]-> ErpUI : не контракт
 
-' --- ERP внутри ---
-Site --> ErpApi
-Tsd --> ErpApi
-ErpUI --> ErpApi
-ErpApi --> ErpDb : через шлюз\n(LI-1, НФТ-6)
+Site -[#gray]-> ErpApi
+Tsd -[#gray]-> ErpApi
+ErpUI -[#gray]-> ErpApi
+ErpApi -[#gray]-> ErpDb : через шлюз\n(LI-1, НФТ-6)
 
-' --- ERP ↔ СЛИ ---
-ErpApi <--> Sli : REST:\nзапросы и ответы\n(НФТ-1)
-ErpApi ..> Sli : событие ASSEMBLED\n(DE-5)
+' --- 8 КОНТРАКТОВ (ERP <-> СЛИ) ---
+ErpApi -[#blue]-> Sli : КНТ-1 Расчёт тарифа
+ErpApi -[#blue]-> Sli : КНТ-2 Валидация
+ErpApi -[#blue,dashed]-> Sli : КНТ-3 События\n(ASSEMBLED, CANCEL, REPRINT)
+Sli -[#blue]-> ErpApi : КНТ-4 Обновление заказа
 
-' --- СЛИ внутри ---
-Sli <--> SliQueue : запись/чтение\n(НФТ-10, 26)
-Sli --> Vault : чтение секретов\n(НФТ-7)
+' --- 8 КОНТРАКТОВ (СЛИ <-> ТК) ---
+Sli -[#orange]-> TkApi : КНТ-5 Тариф ТК
+Sli -[#orange]-> TkApi : КНТ-6 Регистрация ТК
+Sli -[#orange]-> TkApi : КНТ-7 Этикетка ТК
+TkApi -[#orange]-> Sli : КНТ-8 Webhook статуса
 
-' --- СЛИ ↔ ТК и webhook ---
-Sli --> TkApi : REST\n(НФТ-2)
-TkApi --> TkHook : webhook\n(НФТ-3)
-TkHook --> SliQueue : запись\n(НФТ-11)
-TkHook --> TkApi : HTTP 200\nпосле сохранения\n(НФТ-11)
-SliQueue --> Sli : асинхронная\nобработка
+' --- Устройство (не контракт) ---
+Sli -[#purple,dashed]-> Zebra : ZPL\n(DE-6)
 
-' --- СЛИ → Zebra ---
-Sli ..> Zebra : ZPL\n(DE-6)
-
-note bottom of ErpApi
-  DE-5: запись трека и обновление статусов
-  зависят от доработки схемы ERP и REST-шлюза.
-  Транспорт события ASSEMBLED не зафиксирован.
-end note
-
+' --- Нотации ---
 note bottom of Sli
-  Собственного UI у СЛИ нет.
-  Покупатель — сайт, кладовщик — ТСД,
-  оператор и логист — рабочее место ERP.
+  НФТ-4: Собственного UI нет.
+  НФТ-10, 11, 26: Внутри устойчивые очереди
+  событий и задач. Webhook фиксируется
+  в очереди до ответа 200 OK. Реестр
+  заказов — в ERP.
+  НФТ-7: Секреты — в защищенном хранилище.
 end note
 
-note bottom of Zebra
-  DE-6: транспорт ZPL до принтера
-  не зафиксирован в концепции.
+note right of ErpApi
+  DE-5 / AS-4: чтение данных заказа
+  зависит от REST-шлюза ERP.
+  DE-9: запись трека, статуса и
+  cancel_reason (блокирующая зависимость).
 end note
+
+note right of TkApi
+  DE-2 / LI-7: методы отмены
+  и чтения статуса не подтверждены.
+  НФТ-2: Bearer-токен только серверный.
+end note
+
+note right of Zebra
+  DE-6: Транспорт ZPL до принтера
+  не зафиксирован (вне КНТ).
+end note
+
+legend right
+  Синяя сплошная: Проектные REST-вызовы (ERP-СЛИ).
+  Синяя пунктирная: КНТ-3 (транспорт не согласован).
+  Оранжевая: Подтвержденные REST-методы ТК.
+  Серая: Внутренние связи ERP (не контракты).
+  Фиолетовая: I/O устройство (вне КНТ).
+endlegend
 
 @enduml
